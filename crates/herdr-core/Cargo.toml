@@ -10,6 +10,7 @@ name = "herdr-core"
 path = "src/main.rs"
 
 [dependencies]
+async-compression = { version = "0.4", features = ["tokio", "zstd"] }
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 http-body-util = "0.1"
@@ -26,6 +27,7 @@ socket2 = "0.6"
 time = "0.3"
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
 webpki-roots = "1"
+zstd = "0.14"
 clap = { version = "4", features = ["derive"] }
 ghostty-vt = { path = "../ghostty-vt" }
 schemars = "1"

@@ -350,6 +350,40 @@ fn two_machines_that_added_each_other_never_echo_events_back() {
 }
 
 #[test]
+fn a_line_to_another_machine_is_zstd_unless_turned_off() {
+    for compress in [true, false] {
+        let rohan = Session::new();
+        let mut s = Session::new();
+        // ssh that keeps a copy of what `hc connect` on rohan sends back.
+        let (ssh, wire) = (s.root.join("tee-ssh"), s.root.join("wire"));
+        let r = rohan.root.display();
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nenv -i HOME={r} PATH=/usr/bin:/bin HC_SESSION=test XDG_RUNTIME_DIR={r}/run \\\n \
+                 XDG_STATE_HOME={r}/state XDG_CONFIG_HOME={r}/config {BIN} connect | tee -a {}\n",
+                wire.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        s.env.push(("HC_SSH".into(), ssh.display().to_string()));
+        s.env.push(("HC_LINK_ZSTD".into(), if compress { "1" } else { "0" }.into()));
+        s.json(&["machine", "add", "rohan"]);
+        let t = run(&s, &["--on", "rohan", "sh", "-c", "seq -w 1 3000; echo done; sleep 100"]);
+        wait_until("its output", || text(&s, &t).contains("done"));
+        let before = std::fs::metadata(&wire).unwrap().len();
+        let read = s.json(&["read", &t, "--lines", "3000"])["text"].as_str().unwrap().len() as u64;
+        let sent = std::fs::metadata(&wire).unwrap().len() - before;
+        assert!(read > 12_000, "{read}");
+        match compress {
+            true => assert!(sent * 4 < read, "a zstd line sent {sent} bytes for {read} of text"),
+            false => assert!(sent >= read, "a plain line sent {sent} bytes for {read} of text"),
+        }
+    }
+}
+
+#[test]
 fn terminals_on_another_machine_work_like_local_ones() {
     let (rohan, s) = with_rohan_env(&[("HC_TEST_SSH_DELAY", "0.4")]); // a login as slow as a real one
     let local = run(&s, &["sh", "-c", "sleep 100"]);

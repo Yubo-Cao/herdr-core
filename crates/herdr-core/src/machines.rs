@@ -349,6 +349,11 @@ async fn dial_once(
         (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let mut params = json!({"generation": crate::api::GENERATION});
     params.as_object_mut().unwrap().extend(hello.as_object().cloned().unwrap_or_default());
+    // A line can be compressed: `hc connect` there switches once its core
+    // accepts the hello. One that does not know it ignores the ask.
+    if hello["framed"] == true && std::env::var_os("HC_LINK_ZSTD").is_none_or(|v| v != "0") {
+        params["compress"] = json!(["zstd"]);
+    }
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
     let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
     // A login may print a banner first: the reply is the first line that is one.
@@ -426,15 +431,33 @@ async fn dial_once(
             format!("in a terminal, `{}` offers to update it", to.add()),
         )),
         Some(e) => Err(RpcError::from_json(e)),
-        None => Ok(Dialed {
-            child: Some(child),
-            stdin: Box::new(stdin),
-            stdout: lines,
-            stderr: Some(stderr),
-            hello: reply["result"].clone(),
-            network: None,
-        }),
+        None => {
+            let (stdin, stdout): (Box<dyn tokio::io::AsyncWrite + Send + Unpin>, _) =
+                match reply["result"]["compress"] == "zstd" {
+                    true => zstd_line(stdin, lines),
+                    false => (Box::new(stdin), lines),
+                };
+            Ok(Dialed {
+                child: Some(child),
+                stdin,
+                stdout,
+                stderr: Some(stderr),
+                hello: reply["result"].clone(),
+                network: None,
+            })
+        }
     }
+}
+
+/// Both directions of a line as zstd streams, as `hc connect` writes them
+/// (level 3, 8 MiB window). The writer must be flushed after each batch.
+fn zstd_line(
+    stdin: tokio::process::ChildStdin,
+    stdout: BufReader<Reader>,
+) -> (Box<dyn tokio::io::AsyncWrite + Send + Unpin>, BufReader<Reader>) {
+    use async_compression::{Level, tokio::bufread::ZstdDecoder, tokio::write::ZstdEncoder, zstd::CParameter};
+    let encoder = ZstdEncoder::with_quality_and_params(stdin, Level::Precise(3), &[CParameter::window_log(23)]);
+    (Box::new(encoder), BufReader::new(Box::new(ZstdDecoder::new(stdout)) as Reader))
 }
 
 /// `uname -sm` as this binary names platforms: `linux x86_64`, `macos aarch64`.

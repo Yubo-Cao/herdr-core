@@ -524,6 +524,7 @@ fn a_piece_never_answered_gives_the_line_up_and_the_next_put_works() {
     std::fs::write(&ssh, script).unwrap();
     std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     s.env.push((var, ssh.display().to_string()));
+    s.env.push(("HC_LINK_ZSTD".into(), "0".into())); // the filter reads frames
     let config = s.root.join("config/herdr-core/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::write(config, "machine_timeout = 1\n").unwrap();

@@ -528,6 +528,10 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
             if stdin.write_all(&frame).await.is_err() {
                 return;
             }
+            // A compressed line holds bytes until flushed.
+            if out.is_empty() && stdin.flush().await.is_err() {
+                return;
+            }
         }
     });
     // ssh's own messages must not fill its pipe.

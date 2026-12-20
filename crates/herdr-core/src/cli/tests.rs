@@ -220,6 +220,17 @@ fn labels_need_a_key() {
 }
 
 #[test]
+fn connect_switches_to_zstd_only_when_a_framed_hello_asks() {
+    assert!(wants_zstd(br#"{"id":1,"method":"hello","params":{"framed":true,"compress":["zstd"]}}"#));
+    assert!(!wants_zstd(br#"{"id":1,"method":"hello","params":{"framed":true}}"#));
+    assert!(!wants_zstd(br#"{"id":1,"method":"hello","params":{"framed":false,"compress":["zstd"]}}"#));
+    let reply = zstd_reply(b"{\"id\":1,\"result\":{\"framed\":true}}\n").unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap()["result"]["compress"], "zstd");
+    assert_eq!(reply.last(), Some(&b'\n'));
+    assert!(zstd_reply(br#"{"id":1,"error":{"code":-1}}"#).is_none(), "a refused hello stays plain");
+}
+
+#[test]
 fn connect_counts_the_plain_lines_the_core_answers() {
     for (line, answered, last) in [
         (r#"{"jsonrpc":"2.0","id":1,"method":"doc.get"}"#, true, false),

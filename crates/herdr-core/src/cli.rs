@@ -646,6 +646,17 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 let human = format!("{this} is already {v} or newer");
                 return Ok(Some(up_to_date(&paths, v, human)?));
             }
+            // Fork build (Yubo-Cao/herdr-core): an official release would drop zstd
+            // machine lines without a word. Herdr's app asks for this when it wants a
+            // newer core. Releases from elsewhere (HERDR_RELEASES_URL) are taken.
+            if !force && std::env::var_os("HERDR_RELEASES_URL").is_none() {
+                return Err(RpcError::new(
+                    "refused",
+                    format!("{this} is Yubo's fork (zstd machine lines); a release would replace it"),
+                    "rebase the fork on the release and reinstall it (config repo: utilities/common/herdr-core-fork), \
+                     or hc update --force for upstream",
+                ));
+            }
             // Only when asked: hc never checks for updates on its own.
             let scratch = crate::releases::Scratch::new()?;
             let requested = version
@@ -769,13 +780,18 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
 }
 
 /// Copies bytes between stdin/stdout and the core: plain or framed, untouched.
+/// A framed hello that asks for `compress: ["zstd"]` (another core dialing
+/// in, see `machines::dial`) makes everything after the hello and its reply
+/// one zstd stream each way; the reply says so with `compress: "zstd"`.
 fn connect(paths: &Paths) -> Result<(), RpcError> {
     let stream = crate::platform::connect_for_app(paths)?;
     let mut to_core = stream.try_clone().map_err(|e| RpcError::internal(e.to_string()))?;
     let owed = std::sync::Arc::new(std::sync::Mutex::new(Owed::default()));
     let input = owed.clone();
+    let zstd = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = zstd.clone();
     std::thread::spawn(move || {
-        forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
+        forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input, &asked);
         let mut owed = input.lock().unwrap();
         owed.input_done = true;
         // Transports without half-close (Windows pipes, loopback TCP) cannot
@@ -786,10 +802,35 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
     });
     // Unbuffered: std's stdout holds bytes until a newline, and frames have none.
     let mut out = crate::platform::console::stdout();
+    let out_zstd = crate::platform::console::stdout();
+    let mut encoder = None;
+    // Lines held until the hello's reply, once zstd was asked for.
+    let mut head = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     let mut counting = true;
     while let Ok(n @ 1..) = (&stream).read(&mut buf) {
-        if std::io::Write::write_all(&mut *out, &buf[..n]).is_err() {
+        let written = match &mut encoder {
+            Some(e) => zstd_write(e, &buf[..n]),
+            None if zstd.load(std::sync::atomic::Ordering::Acquire) => {
+                head.extend_from_slice(&buf[..n]);
+                let mut ok = true;
+                while let Some(end) = head.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = head.drain(..=end).collect();
+                    let Some(reply) = zstd_reply(&line) else {
+                        ok &= std::io::Write::write_all(&mut *out, &line).is_ok();
+                        continue;
+                    };
+                    ok &= std::io::Write::write_all(&mut *out, &reply).is_ok();
+                    let Ok(mut e) = zstd_encoder(&*out_zstd) else { return Ok(()) };
+                    ok &= zstd_write(&mut e, &std::mem::take(&mut head));
+                    encoder = Some(e);
+                    break;
+                }
+                ok
+            }
+            None => std::io::Write::write_all(&mut *out, &buf[..n]).is_ok(),
+        };
+        if !written {
             break;
         }
         let mut owed = owed.lock().unwrap();
@@ -808,6 +849,40 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// The level and window both ends of a compressed line use: terminal output
+/// repeats across screens, and 8 MiB remembers many of them.
+fn zstd_encoder<W: std::io::Write>(to: W) -> std::io::Result<zstd::stream::write::Encoder<'static, W>> {
+    let mut e = zstd::stream::write::Encoder::new(to, 3)?;
+    e.window_log(23)?;
+    Ok(e)
+}
+
+/// Writes and flushes, so the other end decodes it now.
+fn zstd_write<W: std::io::Write>(e: &mut zstd::stream::write::Encoder<'static, W>, bytes: &[u8]) -> bool {
+    std::io::Write::write_all(e, bytes).and_then(|()| std::io::Write::flush(e)).is_ok()
+}
+
+/// Whether this line is a framed hello that asks for a zstd line.
+fn wants_zstd(line: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(line).is_ok_and(|r| {
+        r["method"] == "hello"
+            && r["params"]["framed"] == true
+            && r["params"]["compress"].as_array().is_some_and(|c| c.iter().any(|c| c == "zstd"))
+    })
+}
+
+/// The hello's successful reply, marked as switching to zstd; `None` for any other line.
+fn zstd_reply(line: &[u8]) -> Option<Vec<u8>> {
+    let mut reply = serde_json::from_slice::<Value>(line).ok()?;
+    if reply["result"]["framed"] != true {
+        return None;
+    }
+    reply["result"]["compress"] = json!("zstd");
+    let mut bytes = serde_json::to_vec(&reply).ok()?;
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
 /// Plain-mode replies the caller is still owed.
 #[derive(Default)]
 struct Owed {
@@ -818,7 +893,12 @@ struct Owed {
 }
 
 /// Forwards the caller's input, counting the plain-mode lines the core answers.
-fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed: &std::sync::Mutex<Owed>) {
+fn forward(
+    from: &mut impl std::io::BufRead,
+    to: &mut impl std::io::Write,
+    owed: &std::sync::Mutex<Owed>,
+    zstd: &std::sync::atomic::AtomicBool,
+) {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -830,13 +910,20 @@ fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed:
             line.push(b'\n');
         }
         let (answered, last) = plain_line(&line);
+        let compress = last && wants_zstd(&line);
         {
             let mut owed = owed.lock().unwrap();
             owed.replies += usize::from(answered);
             owed.plain_ended |= last;
         }
+        // Before the core can answer, so its reply is caught.
+        zstd.store(compress, std::sync::atomic::Ordering::Release);
         if to.write_all(&line).is_err() {
             return;
+        }
+        if compress {
+            let Ok(mut decoder) = zstd::stream::read::Decoder::with_buffer(from) else { return };
+            return pump(&mut decoder, to);
         }
         if last {
             return pump(from, to);
