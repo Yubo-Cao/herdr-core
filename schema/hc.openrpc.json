@@ -623,6 +623,13 @@
               "null"
             ]
           },
+          "compress": {
+            "description": "Active transport compression on this line, if negotiated (`zstd-dict-v1`, `zstd`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "expires_at": {
             "description": "Member expiry (Unix seconds), for temporary network devices.",
             "format": "uint64",
