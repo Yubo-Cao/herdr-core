@@ -343,3 +343,38 @@ fn legacy_paint_keeps_wrapped_rows_on_a_wider_viewer() {
     viewer.write(&source.paint(0));
     assert_eq!(viewer.plain_text(), "ABCDE\nFGH");
 }
+
+#[test]
+fn a_paint_puts_history_directly_above_the_screen() {
+    // Every scrollback row, then every screen row, as plain text.
+    let rows = |t: &Terminal| -> Vec<String> {
+        let (cols, _) = t.size();
+        let mut rows: Vec<String> = (0..t.history_rows())
+            .map(|y| {
+                let sel = t.select(ffi::POINT_HISTORY, (0, y), (cols - 1, y)).unwrap();
+                String::from_utf8_lossy(&t.format_with(ffi::FORMAT_PLAIN, Some(&sel), false, false)).into_owned()
+            })
+            .collect();
+        rows.extend(t.screen_rows());
+        rows.iter().map(|r| r.trim_end().to_string()).collect()
+    };
+    let ten = (0..10).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\r\n");
+    let wrapped = "line 0\r\nline 1 is long enough to wrap\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\n$ ";
+    for (case, bytes) in
+        [("partial", wrapped.to_string()), ("full", ten.clone()), ("empty", format!("{ten}\x1b[H\x1b[2J"))]
+    {
+        let mut source = Terminal::new(20, 4, 1 << 20);
+        source.write(bytes.as_bytes());
+        let available = source.history_rows() as usize;
+        assert!(available >= 3, "{case}: {available} history rows");
+        for reflow in [false, true] {
+            for history in [2, available, 1000] {
+                let mut viewer = Terminal::new(20, 4, 1 << 20);
+                viewer.write(&source.paint_with_reflow(history, reflow));
+                let want = rows(&source);
+                let want = &want[want.len() - history.min(available) - 4..];
+                assert_eq!(rows(&viewer), want, "{case}, reflow {reflow}, history {history}");
+            }
+        }
+    }
+}

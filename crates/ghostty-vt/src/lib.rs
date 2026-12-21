@@ -804,7 +804,9 @@ impl Terminal {
                         out.extend_from_slice(&b"\n".repeat(rows.saturating_sub(1) as usize));
                         out.extend(b"\x1b[H");
                     } else {
-                        out.extend_from_slice(&b"\n".repeat(rows as usize + 1));
+                        // The cursor is on the last history row: one line feed per
+                        // screen row pushes exactly the history into scrollback.
+                        out.extend_from_slice(&b"\n".repeat(rows as usize));
                         out.extend(b"\x1b[H\x1b[2J");
                     }
                 }
