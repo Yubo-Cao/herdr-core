@@ -58,6 +58,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
                         terminal: crate::terminals::address(id),
                         caller: None,
                         lines: if full_screen { 0 } else { FINISHED_LINES },
+                        scroll: false,
                     };
                     let text = tail(terminal_read(core, read).await.map(|r| r.text).unwrap_or_default(), id);
                     has_seen(core, caller.as_deref(), id);

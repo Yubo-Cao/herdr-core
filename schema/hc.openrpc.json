@@ -3469,7 +3469,7 @@
       }
     },
     {
-      "description": "The screen plus `lines` of history as text, live or finished.",
+      "description": "The screen plus `lines` of history as text, live or finished. A full-screen app is scrolled for its history unless `scroll` is false.",
       "errors": [
         {
           "code": -32000,
@@ -3516,6 +3516,16 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        {
+          "description": "Scroll a full-screen app for its history (default). Off: send it no input\nand read only what the core holds: the screen and main-screen scrollback.\nCores with `read_scroll` in `hello.features` take it; older ones scroll.",
+          "name": "scroll",
+          "required": false,
+          "schema": {
+            "default": true,
+            "description": "Scroll a full-screen app for its history (default). Off: send it no input\nand read only what the core holds: the screen and main-screen scrollback.\nCores with `read_scroll` in `hello.features` take it; older ones scroll.",
+            "type": "boolean"
           }
         },
         {

@@ -269,3 +269,21 @@ fn viewers_never_see_the_scrolling_and_a_persons_key_wins() {
     v.shows("keys=x");
     assert!(v.text().contains("line 050"), "the view was restored first:\n{}", v.text());
 }
+
+#[test]
+fn a_read_without_scroll_gives_what_the_core_holds_and_never_moves_the_app() {
+    let s = session();
+    let t = app(&s, &["--lines", "50"]);
+    let r = s.json(&["read", &t, "--lines", "200", "--no-scroll"]);
+    assert_eq!((r["how"].as_str(), r["complete"].as_bool(), r["why"].as_str()), (Some("screen"), Some(false), None));
+    assert!(r["text"].as_str().unwrap().contains("line 050"), "{r}");
+    assert!(screen(&s, &t).contains("wheels=0 keys="), "a read without scroll must not send input");
+
+    // On the main screen the core holds the history itself.
+    let script = "seq -f 'row %03g' 40; exec sleep 60";
+    let sh = s.json(&["run", "--bg", "sh", "-c", script])["address"].as_str().unwrap().to_string();
+    wait_until("printed", || screen(&s, &sh).contains("row 040"));
+    let r = s.json(&["read", &sh, "--lines", "100", "--no-scroll"]);
+    assert_eq!(r["how"], "history", "{r}");
+    assert!(r["text"].as_str().unwrap().starts_with("row 001\nrow 002"), "{r}");
+}

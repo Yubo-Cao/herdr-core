@@ -458,6 +458,12 @@ pub struct ReadParams {
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
     pub lines: usize,
+    /// Scroll a full-screen app for its history (default). Off: send it no input
+    /// and read only what the core holds: the screen and main-screen scrollback.
+    /// Cores with `read_scroll` in `hello.features` take it; older ones scroll.
+    #[arg(long = "no-scroll", action = clap::ArgAction::SetFalse, default_value_t = true)]
+    #[serde(default = "crate::terminals::default_true")]
+    pub scroll: bool,
 }
 
 #[derive(Serialize, JsonSchema)]

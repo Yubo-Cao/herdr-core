@@ -42,8 +42,8 @@ pub(crate) use peers::forget_network_peers;
 use peers::save_peers;
 pub use route::*;
 use route::{deadline_for, line, line_lost, localize_in, map_addresses};
-use run::forward_once;
 pub(crate) use run::grant_key;
+use run::{forward_once, screen_only};
 #[cfg(test)]
 use viewers::automatic_input;
 use viewers::{RESIZE_LOST, SIZE_CONTROL_LOST, negotiate_size, reattach};

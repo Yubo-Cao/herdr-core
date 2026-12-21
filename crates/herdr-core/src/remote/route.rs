@@ -1,6 +1,6 @@
 //! Peer lines, call routing, forwarding, and address localization.
 
-use super::{CALLS_BACK, Line, LineState, forward_once, negotiate_size, put, save_peers};
+use super::{CALLS_BACK, Line, LineState, forward_once, negotiate_size, put, save_peers, screen_only};
 use crate::machines::Machine;
 use crate::rpc::RpcError;
 use crate::runtime::{Core, State};
@@ -546,7 +546,7 @@ pub async fn forward(core: &Core, m: &Machine, method: &str, params: Value) -> R
     }
 }
 
-pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Result<Value, RpcError> {
+pub async fn forward_to(core: &Core, to: &To, method: &str, mut params: Value) -> Result<Value, RpcError> {
     match to {
         To::Machine(m) => forward(core, m, method, params).await,
         To::Peer { id, name } => {
@@ -566,7 +566,11 @@ pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Re
                 Duration::ZERO
             };
             let deadline = deadline_for(core, method, &params) + draft;
-            let reply = line.call(name, method, params, deadline).await?;
+            let partial = screen_only(&line, method, &mut params);
+            let mut reply = line.call(name, method, params, deadline).await?;
+            if partial {
+                reply["complete"] = false.into();
+            }
             Ok(if method.starts_with("doc.") { reply } else { localize(core, name, &[calls_me.as_str()], reply) })
         }
     }

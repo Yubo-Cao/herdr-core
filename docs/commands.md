@@ -485,6 +485,7 @@ Arguments:
 Options:
       --json           JSON output even in a terminal
       --lines <LINES>  Lines of history above the screen [default: 0]
+      --no-scroll      Scroll a full-screen app for its history (default). Off: send it no input and read only what the core holds: the screen and main-screen scrollback. Cores with `read_scroll` in `hello.features` take it; older ones scroll
   -h, --help           Print help
 ```
 

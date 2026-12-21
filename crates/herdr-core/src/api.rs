@@ -25,6 +25,7 @@ pub const FEATURES: &[&str] = &[
     "size_control",
     "restart_environment",
     "put_chunks",
+    "read_scroll",
     crate::network::FEATURE,
     crate::stream::FEATURE,
 ];
@@ -139,7 +140,7 @@ methods! { Ctx<'_>;
         "Set or remove labels (free-form `key=value`, never interpreted).",
         errors ["not_found", "machine_unknown", "invalid_params", "unavailable", "denied"];
     "terminal.read" => terminal_read, ReadParams => ReadResult,
-        "The screen plus `lines` of history as text, live or finished.",
+        "The screen plus `lines` of history as text, live or finished. A full-screen app is scrolled for its history unless `scroll` is false.",
         errors ["not_found", "machine_unknown", "denied"];
     "terminal.attach" => terminal_attach, AttachParams => AttachResult,
         "Open a raw stream to a live terminal on this framed connection (see `hello` with `framed`). Loss ends the stream even when kept; reattach after the restarted event.",
@@ -459,11 +460,12 @@ async fn terminal_label(core: Ctx<'_>, p: LabelParams) -> Result<Public, RpcErro
 async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcError> {
     let id = resolve(core, &p.terminal)?;
     core.saw(p.caller.as_deref(), id);
-    // A full-screen app keeps its history to itself: scroll it to read it.
+    // A full-screen app keeps its history to itself: scroll it to read it, if allowed.
     let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
     if full_screen && p.lines > 0 {
         let lines = p.lines.min(FINISHED_LINES);
-        let result = match core.stitch(id, lines).await {
+        let stitched = if p.scroll { core.stitch(id, lines).await } else { None };
+        let result = match stitched {
             Some((text, complete, why)) => {
                 ReadResult { text, complete, how: "stitched".into(), why: why.map(Into::into) }
             }
@@ -475,7 +477,7 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
                     .terminals
                     .get(&id)
                     .and_then(crate::status::state)
-                    .filter(|w| matches!(*w, "working" | "blocked" | "error"))
+                    .filter(|w| p.scroll && matches!(*w, "working" | "blocked" | "error"))
                     .map(String::from);
                 ReadResult { text, complete: false, how: "screen".into(), why }
             }

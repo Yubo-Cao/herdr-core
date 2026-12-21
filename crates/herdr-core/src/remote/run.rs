@@ -87,6 +87,17 @@ fn not_started(e: &RpcError) -> bool {
     }
 }
 
+/// An older core ignores `scroll: false` and would scroll a full-screen app:
+/// ask it for the screen only. Returns whether it did (the read is then incomplete).
+pub(super) fn screen_only(line: &Line, method: &str, params: &mut Value) -> bool {
+    let older = !line.features.iter().any(|f| f == "read_scroll");
+    let asked = method == "terminal.read" && params["scroll"] == false && params["lines"].as_u64().unwrap_or(0) > 0;
+    if older && asked {
+        params["lines"] = 0.into();
+    }
+    older && asked
+}
+
 pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut params: Value) -> Result<Value, RpcError> {
     if method == "terminal.run" {
         // An older core ends a child with its parent only when asked to.
@@ -103,12 +114,13 @@ pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut par
             crate::machines::update_hint(&m.name, m.is_network()),
         ));
     }
+    let partial = screen_only(&line, method, &mut params);
     let grant = RunGrant::start(core, m, method, &params);
     let result = line.call(&m.name, method, params, deadline).await;
     if let Some(grant) = grant {
         grant.answered(&result);
     }
-    let reply = result.map_err(|e| match e.kind.as_str() {
+    let mut reply = result.map_err(|e| match e.kind.as_str() {
         "unknown_method" => RpcError::new(
             "needs_update",
             format!("{}'s hc is older and has no {method}", m.name),
@@ -116,6 +128,9 @@ pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut par
         ),
         _ => e,
     })?;
+    if partial {
+        reply["complete"] = false.into();
+    }
     // Document contents are opaque: address-shaped keys belong to the client.
     Ok(if method.starts_with("doc.") { reply } else { localize(core, &m.name, &[], reply) })
 }

@@ -144,6 +144,27 @@ fn automatic_input_requires_support_at_every_hop() {
     }
 }
 
+#[test]
+fn a_read_without_scroll_asks_an_older_core_for_its_screen_only() {
+    for features in [json!([]), json!(["read_scroll"])] {
+        let (frames, _rx) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({"features": features}), None);
+        let older = features.as_array().unwrap().is_empty();
+        for (params, downgraded) in [
+            (json!({"terminal": "t1", "lines": 50, "scroll": false}), older),
+            (json!({"terminal": "t1", "lines": 50, "scroll": true}), false),
+            (json!({"terminal": "t1", "lines": 50}), false),
+            (json!({"terminal": "t1", "scroll": false}), false),
+        ] {
+            let mut sent = params.clone();
+            assert_eq!(screen_only(&line, "terminal.read", &mut sent), downgraded, "{features} {params}");
+            assert_eq!(sent["lines"], if downgraded { json!(0) } else { params["lines"].clone() });
+        }
+        let mut other = json!({"lines": 50, "scroll": false});
+        assert!(!screen_only(&line, "file.read", &mut other));
+    }
+}
+
 #[tokio::test]
 async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
     for (feature, confirmed) in [(false, true), (true, false), (true, true)] {

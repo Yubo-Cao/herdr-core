@@ -39,6 +39,14 @@ Errors are JSON-RPC errors with a stable kind and a hint:
 {"code":-32000,"message":"no terminal t9","data":{"kind":"not_found","hint":"..."}}
 ```
 
+`terminal.read` with `lines` scrolls a full-screen app (one on the alternate
+screen) with the mouse wheel to read its history, then scrolls it back. With
+`scroll: false` it never sends the app input: it reads the screen and the
+main-screen scrollback the core holds, and on the alternate screen answers
+with the screen only (`how: "screen"`, `complete: false`). Cores list
+`read_scroll` in `hello.features` when they take it; older cores ignore it
+and scroll, so check first. A relay asks an older core for the screen only.
+
 `hello` with `{"framed": true}` switches the connection to **framed mode**
 after its reply. Use framed mode for `terminal.attach` and the four upload
 methods `terminal.put_begin`, `terminal.put_chunk`, `terminal.put_finish` and
