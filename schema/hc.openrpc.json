@@ -692,6 +692,15 @@
               "null"
             ]
           },
+          "rtt_ms": {
+            "description": "Most recent measured round-trip latency to this machine in milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "session": {
             "description": "The hc session there (null: its default).",
             "type": [
@@ -708,6 +717,15 @@
           },
           "since_ms": {
             "description": "Since when it is not connected (ms since the epoch).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stalled_ms": {
+            "description": "Elapsed milliseconds if the current or recent health probe is stalled (>= 1000 ms).",
             "format": "uint64",
             "minimum": 0,
             "type": [

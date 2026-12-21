@@ -56,6 +56,44 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Round-trip latency and stall state tracked from `refresh_status` probes.
+#[derive(Default)]
+struct Latency {
+    /// Most recent measured round-trip time (ms).
+    rtt_ms: Option<u64>,
+    /// Start time of the currently in-flight `server.status` probe, if any.
+    probe_started: Option<std::time::Instant>,
+    /// Consecutive failed or timed-out probes since the last reply.
+    missed: u32,
+    /// When the last reply arrived (initialized when the line connects).
+    last_ok: Option<std::time::Instant>,
+}
+
+const STALL_THRESHOLD_MS: u64 = 1_000;
+
+impl Latency {
+    fn snapshot(&self, now: std::time::Instant) -> (Option<u64>, Option<u64>) {
+        let elapsed_ms = |since: std::time::Instant| now.saturating_duration_since(since).as_millis() as u64;
+        let stalled = if let Some(started) = self.probe_started {
+            let elapsed = elapsed_ms(started);
+            if self.missed > 0 {
+                let since_ok = self.last_ok.map(elapsed_ms).unwrap_or(elapsed);
+                Some(since_ok.max(elapsed))
+            } else if elapsed >= STALL_THRESHOLD_MS {
+                Some(elapsed)
+            } else {
+                None
+            }
+        } else if self.missed > 0 {
+            let since_ok = self.last_ok.map(elapsed_ms).unwrap_or(STALL_THRESHOLD_MS);
+            Some(since_ok.max(STALL_THRESHOLD_MS))
+        } else {
+            None
+        };
+        (self.rtt_ms, stalled)
+    }
+}
+
 /// One open line: calls go out on channel 0, replies come back by id;
 /// attach streams there are relayed to viewers here.
 pub struct Line {
@@ -71,6 +109,8 @@ pub struct Line {
     features: Vec<String>,
     /// Negotiated transport compression codec on this line, if any.
     compress: Option<String>,
+    /// Measured RTT and stall state from periodic health probes.
+    latency: Mutex<Latency>,
     network_peer: Option<crate::network::Peer>,
     closed: AtomicBool,
     /// Puts in pieces take turns on it.
@@ -90,6 +130,7 @@ impl Line {
             network_peer,
             features: features.filter_map(|f| f.as_str().map(String::from)).collect(),
             compress: hello["compress"].as_str().map(String::from),
+            latency: Mutex::new(Latency { last_ok: Some(std::time::Instant::now()), ..Default::default() }),
             frames,
             closed: AtomicBool::new(false),
             pending: Mutex::default(),
@@ -99,6 +140,10 @@ impl Line {
             bulk: Default::default(),
             retired: Default::default(),
         })
+    }
+
+    fn latency_snapshot(&self) -> (Option<u64>, Option<u64>) {
+        lock(&self.latency).snapshot(std::time::Instant::now())
     }
 
     fn close(&self) {
@@ -273,15 +318,26 @@ pub struct MachineView {
     /// Active transport compression on this line, if negotiated (`zstd-dict-v1`, `zstd`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compress: Option<String>,
+    /// Most recent measured round-trip latency to this machine in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    /// Elapsed milliseconds if the current or recent health probe is stalled (>= 1000 ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled_ms: Option<u64>,
 }
 
 pub fn view(st: &State, m: &Machine) -> MachineView {
-    let (state, since_ms, why, compress) = match st.lines.get(&m.id) {
-        None | Some(LineState::Connecting) => ("connecting", None, None, None),
-        Some(LineState::Connected(line)) => ("connected", None, None, line.compress.clone()),
-        Some(LineState::NeedsLogin { since_ms }) => ("needs_login", Some(*since_ms), None, None),
-        Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None, None),
-        Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone()), None),
+    let (state, since_ms, why, compress, rtt_ms, stalled_ms) = match st.lines.get(&m.id) {
+        None | Some(LineState::Connecting) => ("connecting", None, None, None, None, None),
+        Some(LineState::Connected(line)) => {
+            let (rtt_ms, stalled_ms) = line.latency_snapshot();
+            ("connected", None, None, line.compress.clone(), rtt_ms, stalled_ms)
+        }
+        Some(LineState::NeedsLogin { since_ms }) => ("needs_login", Some(*since_ms), None, None, None, None),
+        Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None, None, None, None),
+        Some(LineState::Unreachable { since_ms, why }) => {
+            ("unreachable", Some(*since_ms), Some(why.clone()), None, None, None)
+        }
     };
     MachineView {
         machine: m.clone(),
@@ -296,6 +352,8 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         outbound: None,
         expires_at: None,
         compress,
+        rtt_ms,
+        stalled_ms,
     }
 }
 
@@ -499,11 +557,28 @@ async fn supervise(core: Arc<Core>, mut id: String) {
 
 async fn refresh_status(core: &Arc<Core>, m: &Machine, line: &Arc<Line>, interval: Duration) {
     loop {
-        if let Ok(status) = line.call(&m.name, "server.status", json!({}), Duration::from_secs(2)).await {
-            let mut st = core.lock();
-            let Some(saved) = st.machines.iter_mut().find(|saved| saved.id == m.id) else { return };
-            saved.keeps_running_after_logout = status["keeps_running_after_logout"].as_bool();
-            saved.logout_linger_user = status["logout_linger_user"].as_str().map(String::from);
+        let started = std::time::Instant::now();
+        lock(&line.latency).probe_started = Some(started);
+        match line.call(&m.name, "server.status", json!({}), Duration::from_secs(10)).await {
+            Ok(status) => {
+                let rtt_ms = started.elapsed().as_millis() as u64;
+                {
+                    let mut lat = lock(&line.latency);
+                    lat.rtt_ms = Some(rtt_ms);
+                    lat.probe_started = None;
+                    lat.missed = 0;
+                    lat.last_ok = Some(std::time::Instant::now());
+                }
+                let mut st = core.lock();
+                let Some(saved) = st.machines.iter_mut().find(|saved| saved.id == m.id) else { return };
+                saved.keeps_running_after_logout = status["keeps_running_after_logout"].as_bool();
+                saved.logout_linger_user = status["logout_linger_user"].as_str().map(String::from);
+            }
+            Err(_) => {
+                let mut lat = lock(&line.latency);
+                lat.probe_started = None;
+                lat.missed = lat.missed.saturating_add(1);
+            }
         }
         tokio::time::sleep(interval).await;
     }

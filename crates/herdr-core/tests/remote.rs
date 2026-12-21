@@ -372,8 +372,17 @@ fn a_line_to_another_machine_is_zstd_unless_turned_off() {
         s.json(&["machine", "add", "rohan"]);
         let t = run(&s, &["--on", "rohan", "sh", "-c", "seq -w 1 3000; echo done; sleep 100"]);
         wait_until("its output", || text(&s, &t).contains("done"));
+        wait_until("rtt measurement", || {
+            s.json(&["machine", "ls"])["machines"]
+                .as_array()
+                .and_then(|ms| ms.iter().find(|m| m["name"] == "rohan"))
+                .and_then(|m| m["rtt_ms"].as_u64())
+                .is_some()
+        });
         let machines = s.json(&["machine", "ls"]);
         let rohan_view = machines["machines"].as_array().unwrap().iter().find(|m| m["name"] == "rohan").unwrap();
+        assert!(rohan_view["rtt_ms"].as_u64().is_some(), "{rohan_view}");
+        assert!(rohan_view.get("stalled_ms").is_none(), "{rohan_view}");
         match compress {
             true => assert_eq!(rohan_view["compress"], "zstd-dict-v1", "{rohan_view}"),
             false => assert!(rohan_view.get("compress").is_none(), "{rohan_view}"),

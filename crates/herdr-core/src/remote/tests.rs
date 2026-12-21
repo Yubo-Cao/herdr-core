@@ -983,3 +983,29 @@ async fn tell_peer_frames_each_child_note_separately() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn latency_snapshot_tracks_rtt_in_flight_stalls_and_recovery() {
+    let base = std::time::Instant::now();
+    let mut lat = Latency { last_ok: Some(base), ..Default::default() };
+    assert_eq!(lat.snapshot(base), (None, None));
+
+    // A fast probe (< 1s) does not flicker as stalled while in flight.
+    lat.probe_started = Some(base);
+    assert_eq!(lat.snapshot(base + Duration::from_millis(250)), (None, None));
+    // Once a probe has waited >= 1s with no reply, stalled_ms reports elapsed time.
+    assert_eq!(lat.snapshot(base + Duration::from_millis(1_400)), (None, Some(1_400)));
+
+    // Completing the probe clears stalled_ms and records rtt_ms.
+    lat.rtt_ms = Some(35);
+    lat.probe_started = None;
+    lat.missed = 0;
+    lat.last_ok = Some(base + Duration::from_millis(2_000));
+    assert_eq!(lat.snapshot(base + Duration::from_millis(2_500)), (Some(35), None));
+
+    // After a timed-out probe (missed > 0), stalled_ms stays active between retries.
+    lat.missed = 1;
+    assert_eq!(lat.snapshot(base + Duration::from_millis(12_000)), (Some(35), Some(10_000)));
+    lat.probe_started = Some(base + Duration::from_millis(15_000));
+    assert_eq!(lat.snapshot(base + Duration::from_millis(15_200)), (Some(35), Some(13_200)));
+}

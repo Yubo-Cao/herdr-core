@@ -682,6 +682,8 @@ impl Network {
                 outbound: Some(member.outbound),
                 expires_at: member.expires_at,
                 compress: None,
+                rtt_ms: None,
+                stalled_ms: None,
             });
         }
     }
