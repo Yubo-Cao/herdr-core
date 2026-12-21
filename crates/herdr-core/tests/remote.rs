@@ -372,6 +372,12 @@ fn a_line_to_another_machine_is_zstd_unless_turned_off() {
         s.json(&["machine", "add", "rohan"]);
         let t = run(&s, &["--on", "rohan", "sh", "-c", "seq -w 1 3000; echo done; sleep 100"]);
         wait_until("its output", || text(&s, &t).contains("done"));
+        let machines = s.json(&["machine", "ls"]);
+        let rohan_view = machines["machines"].as_array().unwrap().iter().find(|m| m["name"] == "rohan").unwrap();
+        match compress {
+            true => assert_eq!(rohan_view["compress"], "zstd-dict-v1", "{rohan_view}"),
+            false => assert!(rohan_view.get("compress").is_none(), "{rohan_view}"),
+        }
         let before = std::fs::metadata(&wire).unwrap().len();
         let read = s.json(&["read", &t, "--lines", "3000"])["text"].as_str().unwrap().len() as u64;
         let sent = std::fs::metadata(&wire).unwrap().len() - before;

@@ -69,6 +69,8 @@ pub struct Line {
     mirror: Mutex<(u64, Option<u32>, Vec<u8>)>,
     /// What the core there said it can do (its `hello`).
     features: Vec<String>,
+    /// Negotiated transport compression codec on this line, if any.
+    compress: Option<String>,
     network_peer: Option<crate::network::Peer>,
     closed: AtomicBool,
     /// Puts in pieces take turns on it.
@@ -87,6 +89,7 @@ impl Line {
         Arc::new(Line {
             network_peer,
             features: features.filter_map(|f| f.as_str().map(String::from)).collect(),
+            compress: hello["compress"].as_str().map(String::from),
             frames,
             closed: AtomicBool::new(false),
             pending: Mutex::default(),
@@ -267,15 +270,18 @@ pub struct MachineView {
     /// Member expiry (Unix seconds), for temporary network devices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// Active transport compression on this line, if negotiated (`zstd-dict-v1`, `zstd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress: Option<String>,
 }
 
 pub fn view(st: &State, m: &Machine) -> MachineView {
-    let (state, since_ms, why) = match st.lines.get(&m.id) {
-        None | Some(LineState::Connecting) => ("connecting", None, None),
-        Some(LineState::Connected(_)) => ("connected", None, None),
-        Some(LineState::NeedsLogin { since_ms }) => ("needs_login", Some(*since_ms), None),
-        Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None),
-        Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone())),
+    let (state, since_ms, why, compress) = match st.lines.get(&m.id) {
+        None | Some(LineState::Connecting) => ("connecting", None, None, None),
+        Some(LineState::Connected(line)) => ("connected", None, None, line.compress.clone()),
+        Some(LineState::NeedsLogin { since_ms }) => ("needs_login", Some(*since_ms), None, None),
+        Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None, None),
+        Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone()), None),
     };
     MachineView {
         machine: m.clone(),
@@ -289,6 +295,7 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         inbound: None,
         outbound: None,
         expires_at: None,
+        compress,
     }
 }
 

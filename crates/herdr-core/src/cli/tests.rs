@@ -221,13 +221,71 @@ fn labels_need_a_key() {
 
 #[test]
 fn connect_switches_to_zstd_only_when_a_framed_hello_asks() {
-    assert!(wants_zstd(br#"{"id":1,"method":"hello","params":{"framed":true,"compress":["zstd"]}}"#));
-    assert!(!wants_zstd(br#"{"id":1,"method":"hello","params":{"framed":true}}"#));
-    assert!(!wants_zstd(br#"{"id":1,"method":"hello","params":{"framed":false,"compress":["zstd"]}}"#));
-    let reply = zstd_reply(b"{\"id\":1,\"result\":{\"framed\":true}}\n").unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap()["result"]["compress"], "zstd");
-    assert_eq!(reply.last(), Some(&b'\n'));
-    assert!(zstd_reply(br#"{"id":1,"error":{"code":-1}}"#).is_none(), "a refused hello stays plain");
+    use crate::machines::LinkCompress;
+    assert_eq!(
+        requested_compress(br#"{"id":1,"method":"hello","params":{"framed":true,"compress":["zstd-dict-v1","zstd"]}}"#),
+        Some(LinkCompress::ZstdDictV1),
+    );
+    assert_eq!(
+        requested_compress(br#"{"id":1,"method":"hello","params":{"framed":true,"compress":["zstd"]}}"#),
+        Some(LinkCompress::Zstd),
+    );
+    assert_eq!(requested_compress(br#"{"id":1,"method":"hello","params":{"framed":true}}"#), None);
+    assert_eq!(
+        requested_compress(br#"{"id":1,"method":"hello","params":{"framed":false,"compress":["zstd-dict-v1","zstd"]}}"#),
+        None,
+    );
+    for codec in [LinkCompress::ZstdDictV1, LinkCompress::Zstd] {
+        let reply = compress_reply(b"{\"id\":1,\"result\":{\"framed\":true}}\n", codec).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap()["result"]["compress"], codec.as_str());
+        assert_eq!(reply.last(), Some(&b'\n'));
+    }
+    assert!(
+        compress_reply(br#"{"id":1,"error":{"code":-1}}"#, LinkCompress::ZstdDictV1).is_none(),
+        "a refused hello stays plain",
+    );
+}
+
+#[test]
+fn zstd_dict_v1_beats_plain_zstd_on_cold_terminal_and_rpc_frames() {
+    use crate::machines::{LINK_DICT_V1, LinkCompress};
+    use std::io::Read as _;
+
+    // Cold-start batch: ANSI styled Claude Code UI + herdr-core JSON-RPC status event.
+    let sample = concat!(
+        "\x1b[2K\x1b[1m\x1b[38;2;217;119;87m╭────────────────────────────────────────╮\x1b[0m\r\n",
+        "\x1b[2K│ ⠋ Claude Code Thinking... Read(src/main.rs) ✓ │\r\n",
+        "\x1b[2K\x1b[39m╰────────────────────────────────────────╯\x1b[0m\r\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"events.subscribe\",\"params\":{}}\n",
+        "{\"event\":\"status\",\"address\":\"t1\",\"status\":\"working\",\"agent\":\"claude-code\"}\n",
+    )
+    .as_bytes();
+
+    let mut plain_buf = Vec::new();
+    {
+        let mut enc = zstd_encoder(&mut plain_buf, LinkCompress::Zstd).unwrap();
+        assert!(zstd_write(&mut enc, sample));
+    }
+
+    let mut dict_buf = Vec::new();
+    {
+        let mut enc = zstd_encoder(&mut dict_buf, LinkCompress::ZstdDictV1).unwrap();
+        assert!(zstd_write(&mut enc, sample));
+    }
+
+    assert!(
+        dict_buf.len() < plain_buf.len(),
+        "expected zstd-dict-v1 ({}) < plain zstd ({}) on {} byte cold sample",
+        dict_buf.len(),
+        plain_buf.len(),
+        sample.len(),
+    );
+
+    // Round-trip via sync Decoder::with_dictionary.
+    let mut dec = zstd::stream::read::Decoder::with_dictionary(&dict_buf[..], LINK_DICT_V1).unwrap();
+    let mut decoded = vec![0u8; sample.len()];
+    dec.read_exact(&mut decoded).unwrap();
+    assert_eq!(decoded, sample);
 }
 
 #[test]

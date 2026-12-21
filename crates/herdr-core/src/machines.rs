@@ -251,6 +251,74 @@ fn is_windows(target: &str) -> bool {
 /// install. `.\` reads the same in cmd and PowerShell.
 const WINDOWS_HC: &str = r".\AppData\Local\Programs\herdr-core\herdr-core.exe";
 
+/// Preset raw dictionary for `zstd-dict-v1` machine lines: combines Thyra's
+/// canonical terminal dictionary (ANSI CSI/SGR escapes, box drawing, spinners,
+/// agent UI chrome, common dev/shell tokens) with high-frequency herdr-core
+/// JSON-RPC wire tokens. Both ends preload this before byte 0 so cold-start
+/// frames and small batches compress immediately, while the continuous zstd
+/// stream's sliding window extends it with live session output.
+pub(crate) const LINK_DICT_V1: &[u8] = concat!(
+    "\x1b[0m\x1b[m\x1b[?7l\x1b[?7h\x1b[2K\x1b[K\x1b[H\x1b[2J\x1b[?25h\x1b[?25l\x1b[r",
+    "\x1b[1S\x1b[1T\x1b[2S\x1b[2T\x1b[38;2;\x1b[48;2;\x1b[38;5;\x1b[48;5;",
+    "\x1b[1m\x1b[2m\x1b[3m\x1b[4m\x1b[7m\x1b[22m\x1b[23m\x1b[24m\x1b[27m\x1b[39m\x1b[49m",
+    "\x1b[30m\x1b[31m\x1b[32m\x1b[33m\x1b[34m\x1b[35m\x1b[36m\x1b[37m",
+    "\x1b[90m\x1b[91m\x1b[92m\x1b[93m\x1b[94m\x1b[95m\x1b[96m\x1b[97m]8;;\x1b\\",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "════════════════════════════════════════════════════════════════════════════════",
+    "╭╮╰╯┌┐└┘│┃║├┤┬┴┼❯ › → ● ○ ✓ ✗ ⚠ ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏",
+    "Claude CodeCodexCursorThinkingRead(Edit(Write(Bash(Grep(Glob(ToolResult",
+    "ErrorWarningSuccessCompletedRunningPendingQueuedtokenscontextmodelcostmssecsMBKBGB",
+    "http://https://localhost127.0.0.1/home//Users/src/test/packages/clients/server/shared/",
+    "import export const let var function return async await class struct enum protocol ",
+    "public private internal static final override guard if else switch case for while try ",
+    "catch throw new true false null undefined nil self this super String Int Bool Void ",
+    "Error Result Task Actor Data URL JSON UTF8utf8.ts.tsx.swift.py.rs.go.json.md.yml.sh",
+    "git statusgit diffgit commitbun testswift testnpm runcargo test        \n",
+    "{\"jsonrpc\":\"2.0\",\"id\":,\"method\":\"events.subscribe\",\"params\":{",
+    "\"method\":\"terminal.read\",\"method\":\"terminal.write\",\"method\":\"terminal.resize\",",
+    "\"method\":\"terminal.attach\",\"method\":\"terminal.run\",\"method\":\"terminal.send\",",
+    "\"method\":\"doc.get\",\"method\":\"doc.set\",\"result\":{\"framed\":true,\"compress\":\"zstd-dict-v1\",",
+    "\"event\":\"heartbeat\",\"event\":\"status\",\"event\":\"title\",\"event\":\"labels\",\"event\":\"size\",",
+    "\"event\":\"doc\",\"event\":\"created\",\"event\":\"finished\",\"event\":\"turn\",",
+    "\"status\":\"working\",\"status\":\"blocked\",\"status\":\"done\",\"status\":\"idle\",\"state\":\"live\",",
+    "\"herdr.space\":\"s_\",\"herdr.tab\":\"t\",\"herdr.pinned\":\"1\",\"herdr-app\",",
+    "\"terminals\":[{\"address\":\"t\",\"cwd\":\"/home/\",\"title\":\"\",\"labels\":{",
+    "\"cols\":,\"rows\":,\"turn\":,\"seq\":,\"agent\":\"claude-code\",\"agent\":\"codex\",\"agent\":\"cursor\"",
+).as_bytes();
+
+/// Compression codec negotiated on a framed SSH machine line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum LinkCompress {
+    Zstd = 1,
+    ZstdDictV1 = 2,
+}
+
+impl LinkCompress {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::ZstdDictV1 => "zstd-dict-v1",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "zstd-dict-v1" => Some(Self::ZstdDictV1),
+            "zstd" => Some(Self::Zstd),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Zstd),
+            2 => Some(Self::ZstdDictV1),
+            _ => None,
+        }
+    }
+}
+
 /// The pipe to the core there: `herdr-core connect`, found on PATH, else in
 /// ~/.local/bin. On Windows, whose shell may be cmd or PowerShell, one line
 /// both read alike; the installer put hc on PATH. Never prompts: a login a
@@ -272,7 +340,12 @@ fn pipe(
             "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; {session}exec \"$p\" connect'"
         )
     };
-    let options = ["BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=15", "ServerAliveCountMax=4"];
+    let mut options = vec!["BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=15", "ServerAliveCountMax=4"];
+    // When zstd line compression is enabled, disable SSH's own zlib so we never
+    // double-compress already-compressed zstd streams.
+    if std::env::var_os("HC_LINK_ZSTD").is_none_or(|v| v != "0") {
+        options.push("Compression=no");
+    }
     let mut cmd = tokio::process::Command::from(to.command(paths, &options, &remote)?);
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
@@ -350,9 +423,11 @@ async fn dial_once(
     let mut params = json!({"generation": crate::api::GENERATION});
     params.as_object_mut().unwrap().extend(hello.as_object().cloned().unwrap_or_default());
     // A line can be compressed: `hc connect` there switches once its core
-    // accepts the hello. One that does not know it ignores the ask.
+    // accepts the hello. Prefer streaming zstd with our preset terminal +
+    // protocol dictionary (`zstd-dict-v1`), falling back to plain streaming
+    // `zstd` for older fork builds, or plain frames for upstream cores.
     if hello["framed"] == true && std::env::var_os("HC_LINK_ZSTD").is_none_or(|v| v != "0") {
-        params["compress"] = json!(["zstd"]);
+        params["compress"] = json!(["zstd-dict-v1", "zstd"]);
     }
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
     let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
@@ -432,11 +507,11 @@ async fn dial_once(
         )),
         Some(e) => Err(RpcError::from_json(e)),
         None => {
-            let (stdin, stdout): (Box<dyn tokio::io::AsyncWrite + Send + Unpin>, _) =
-                match reply["result"]["compress"] == "zstd" {
-                    true => zstd_line(stdin, lines),
-                    false => (Box::new(stdin), lines),
-                };
+            let codec = reply["result"]["compress"].as_str().and_then(LinkCompress::from_name);
+            let (stdin, stdout): (Box<dyn tokio::io::AsyncWrite + Send + Unpin>, _) = match codec {
+                Some(codec) => zstd_line(stdin, lines, codec),
+                None => (Box::new(stdin), lines),
+            };
             Ok(Dialed {
                 child: Some(child),
                 stdin,
@@ -449,15 +524,27 @@ async fn dial_once(
     }
 }
 
-/// Both directions of a line as zstd streams, as `hc connect` writes them
-/// (level 3, 8 MiB window). The writer must be flushed after each batch.
+/// Both directions of a line as continuous zstd streams, matching `hc connect`
+/// (level 3, with `LINK_DICT_V1` when `zstd-dict-v1` is negotiated, or an 8 MiB
+/// window for plain `zstd`). The writer must be flushed after each batch.
 fn zstd_line(
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<Reader>,
+    codec: LinkCompress,
 ) -> (Box<dyn tokio::io::AsyncWrite + Send + Unpin>, BufReader<Reader>) {
     use async_compression::{Level, tokio::bufread::ZstdDecoder, tokio::write::ZstdEncoder, zstd::CParameter};
-    let encoder = ZstdEncoder::with_quality_and_params(stdin, Level::Precise(3), &[CParameter::window_log(23)]);
-    (Box::new(encoder), BufReader::new(Box::new(ZstdDecoder::new(stdout)) as Reader))
+    match codec {
+        LinkCompress::ZstdDictV1 => {
+            let encoder = ZstdEncoder::with_dict(stdin, Level::Precise(3), LINK_DICT_V1)
+                .expect("static zstd link dictionary");
+            let decoder = ZstdDecoder::with_dict(stdout, LINK_DICT_V1).expect("static zstd link dictionary");
+            (Box::new(encoder), BufReader::new(Box::new(decoder) as Reader))
+        }
+        LinkCompress::Zstd => {
+            let encoder = ZstdEncoder::with_quality_and_params(stdin, Level::Precise(3), &[CParameter::window_log(23)]);
+            (Box::new(encoder), BufReader::new(Box::new(ZstdDecoder::new(stdout)) as Reader))
+        }
+    }
 }
 
 /// `uname -sm` as this binary names platforms: `linux x86_64`, `macos aarch64`.
@@ -713,12 +800,16 @@ mod tests {
     fn a_windows_box_gets_one_line_cmd_and_powershell_read_alike() {
         let paths = crate::paths::Paths::from_env().unwrap();
         let cmd = pipe(&paths, Reach { target: "winbox", via: false }, Some("s1"), true).unwrap();
-        let line = cmd.as_std().get_args().last().unwrap().to_string_lossy().into_owned();
+        let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let line = args.last().unwrap();
         assert_eq!(
-            line,
+            *line,
             format!(
                 "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} connect --session s1) else (echo {NOT_HERE} 1>&2 & exit /b 127)\""
             )
         );
+        if std::env::var_os("HC_SSH").is_none() && std::env::var_os("HC_LINK_ZSTD").is_none_or(|v| v != "0") {
+            assert!(args.iter().any(|a| a == "Compression=no"), "expected SSH zlib disabled: {args:?}");
+        }
     }
 }

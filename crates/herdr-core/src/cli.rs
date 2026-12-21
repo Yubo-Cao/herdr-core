@@ -652,7 +652,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             if !force && std::env::var_os("HERDR_RELEASES_URL").is_none() {
                 return Err(RpcError::new(
                     "refused",
-                    format!("{this} is Yubo's fork (zstd machine lines); a release would replace it"),
+                    format!("{this} is Yubo's fork (zstd+dict machine lines); a release would replace it"),
                     "rebase the fork on the release and reinstall it (config repo: utilities/common/herdr-core-fork), \
                      or hc update --force for upstream",
                 ));
@@ -780,16 +780,17 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
 }
 
 /// Copies bytes between stdin/stdout and the core: plain or framed, untouched.
-/// A framed hello that asks for `compress: ["zstd"]` (another core dialing
-/// in, see `machines::dial`) makes everything after the hello and its reply
-/// one zstd stream each way; the reply says so with `compress: "zstd"`.
+/// A framed hello that asks for `compress: ["zstd-dict-v1", "zstd"]` (another
+/// core dialing in, see `machines::dial`) makes everything after the hello and
+/// its reply one continuous zstd stream each way; the reply announces the
+/// chosen codec in `result.compress`.
 fn connect(paths: &Paths) -> Result<(), RpcError> {
     let stream = crate::platform::connect_for_app(paths)?;
     let mut to_core = stream.try_clone().map_err(|e| RpcError::internal(e.to_string()))?;
     let owed = std::sync::Arc::new(std::sync::Mutex::new(Owed::default()));
     let input = owed.clone();
-    let zstd = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let asked = zstd.clone();
+    let compress = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let asked = compress.clone();
     std::thread::spawn(move || {
         forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input, &asked);
         let mut owed = input.lock().unwrap();
@@ -811,24 +812,26 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
     while let Ok(n @ 1..) = (&stream).read(&mut buf) {
         let written = match &mut encoder {
             Some(e) => zstd_write(e, &buf[..n]),
-            None if zstd.load(std::sync::atomic::Ordering::Acquire) => {
-                head.extend_from_slice(&buf[..n]);
-                let mut ok = true;
-                while let Some(end) = head.iter().position(|b| *b == b'\n') {
-                    let line: Vec<u8> = head.drain(..=end).collect();
-                    let Some(reply) = zstd_reply(&line) else {
-                        ok &= std::io::Write::write_all(&mut *out, &line).is_ok();
-                        continue;
-                    };
-                    ok &= std::io::Write::write_all(&mut *out, &reply).is_ok();
-                    let Ok(mut e) = zstd_encoder(&*out_zstd) else { return Ok(()) };
-                    ok &= zstd_write(&mut e, &std::mem::take(&mut head));
-                    encoder = Some(e);
-                    break;
+            None => match crate::machines::LinkCompress::from_u8(compress.load(std::sync::atomic::Ordering::Acquire)) {
+                Some(codec) => {
+                    head.extend_from_slice(&buf[..n]);
+                    let mut ok = true;
+                    while let Some(end) = head.iter().position(|b| *b == b'\n') {
+                        let line: Vec<u8> = head.drain(..=end).collect();
+                        let Some(reply) = compress_reply(&line, codec) else {
+                            ok &= std::io::Write::write_all(&mut *out, &line).is_ok();
+                            continue;
+                        };
+                        ok &= std::io::Write::write_all(&mut *out, &reply).is_ok();
+                        let Ok(mut e) = zstd_encoder(&*out_zstd, codec) else { return Ok(()) };
+                        ok &= zstd_write(&mut e, &std::mem::take(&mut head));
+                        encoder = Some(e);
+                        break;
+                    }
+                    ok
                 }
-                ok
-            }
-            None => std::io::Write::write_all(&mut *out, &buf[..n]).is_ok(),
+                None => std::io::Write::write_all(&mut *out, &buf[..n]).is_ok(),
+            },
         };
         if !written {
             break;
@@ -849,10 +852,20 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// The level and window both ends of a compressed line use: terminal output
-/// repeats across screens, and 8 MiB remembers many of them.
-fn zstd_encoder<W: std::io::Write>(to: W) -> std::io::Result<zstd::stream::write::Encoder<'static, W>> {
-    let mut e = zstd::stream::write::Encoder::new(to, 3)?;
+/// The level, preset dictionary (for `zstd-dict-v1`), and 8 MiB sliding window
+/// `hc connect` uses for outbound frames: terminal output repeats across
+/// screens, and preloading the terminal + protocol dictionary compresses cold
+/// starts and small batches from byte 0.
+fn zstd_encoder<W: std::io::Write>(
+    to: W,
+    codec: crate::machines::LinkCompress,
+) -> std::io::Result<zstd::stream::write::Encoder<'static, W>> {
+    let mut e = match codec {
+        crate::machines::LinkCompress::ZstdDictV1 => {
+            zstd::stream::write::Encoder::with_dictionary(to, 3, crate::machines::LINK_DICT_V1)?
+        }
+        crate::machines::LinkCompress::Zstd => zstd::stream::write::Encoder::new(to, 3)?,
+    };
     e.window_log(23)?;
     Ok(e)
 }
@@ -862,22 +875,29 @@ fn zstd_write<W: std::io::Write>(e: &mut zstd::stream::write::Encoder<'static, W
     std::io::Write::write_all(e, bytes).and_then(|()| std::io::Write::flush(e)).is_ok()
 }
 
-/// Whether this line is a framed hello that asks for a zstd line.
-fn wants_zstd(line: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(line).is_ok_and(|r| {
-        r["method"] == "hello"
-            && r["params"]["framed"] == true
-            && r["params"]["compress"].as_array().is_some_and(|c| c.iter().any(|c| c == "zstd"))
-    })
+/// The highest-priority compression codec requested by a framed hello.
+fn requested_compress(line: &[u8]) -> Option<crate::machines::LinkCompress> {
+    let r = serde_json::from_slice::<Value>(line).ok()?;
+    if r["method"] != "hello" || r["params"]["framed"] != true {
+        return None;
+    }
+    let offered = r["params"]["compress"].as_array()?;
+    if offered.iter().any(|c| c == "zstd-dict-v1") {
+        Some(crate::machines::LinkCompress::ZstdDictV1)
+    } else if offered.iter().any(|c| c == "zstd") {
+        Some(crate::machines::LinkCompress::Zstd)
+    } else {
+        None
+    }
 }
 
-/// The hello's successful reply, marked as switching to zstd; `None` for any other line.
-fn zstd_reply(line: &[u8]) -> Option<Vec<u8>> {
+/// The hello's successful reply, marked as switching to `codec`; `None` for any other line.
+fn compress_reply(line: &[u8], codec: crate::machines::LinkCompress) -> Option<Vec<u8>> {
     let mut reply = serde_json::from_slice::<Value>(line).ok()?;
     if reply["result"]["framed"] != true {
         return None;
     }
-    reply["result"]["compress"] = json!("zstd");
+    reply["result"]["compress"] = json!(codec.as_str());
     let mut bytes = serde_json::to_vec(&reply).ok()?;
     bytes.push(b'\n');
     Some(bytes)
@@ -897,7 +917,7 @@ fn forward(
     from: &mut impl std::io::BufRead,
     to: &mut impl std::io::Write,
     owed: &std::sync::Mutex<Owed>,
-    zstd: &std::sync::atomic::AtomicBool,
+    compress: &std::sync::atomic::AtomicU8,
 ) {
     let mut line = Vec::new();
     loop {
@@ -910,19 +930,25 @@ fn forward(
             line.push(b'\n');
         }
         let (answered, last) = plain_line(&line);
-        let compress = last && wants_zstd(&line);
+        let codec = if last { requested_compress(&line) } else { None };
         {
             let mut owed = owed.lock().unwrap();
             owed.replies += usize::from(answered);
             owed.plain_ended |= last;
         }
         // Before the core can answer, so its reply is caught.
-        zstd.store(compress, std::sync::atomic::Ordering::Release);
+        compress.store(codec.map_or(0, |c| c as u8), std::sync::atomic::Ordering::Release);
         if to.write_all(&line).is_err() {
             return;
         }
-        if compress {
-            let Ok(mut decoder) = zstd::stream::read::Decoder::with_buffer(from) else { return };
+        if let Some(codec) = codec {
+            let decoder = match codec {
+                crate::machines::LinkCompress::ZstdDictV1 => {
+                    zstd::stream::read::Decoder::with_dictionary(from, crate::machines::LINK_DICT_V1)
+                }
+                crate::machines::LinkCompress::Zstd => zstd::stream::read::Decoder::with_buffer(from),
+            };
+            let Ok(mut decoder) = decoder else { return };
             return pump(&mut decoder, to);
         }
         if last {
